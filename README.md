@@ -233,9 +233,20 @@ Models are trained on the [ASVspoof 2019 LA dataset](https://www.asvspoof.org/in
 
 ## 📂 Deployment
 
-### Frontend (Vercel)
+### Frontend (Vercel) — Android-Faithful Web App + APK Installer
 
-The frontend is configured for Vercel deployment with SPA rewrites:
+The web app mirrors the exact **VoiceShield Android Jetpack Compose** experience (OTP + Voice Identity onboarding, Favorites, Recents, Contacts, Dialpad, Shield Hub live mic diagnostic, Active Call with `be_aware.mp3` alert, Speaker Protection, and Settings) as an installable PWA — plus a floating **Install VoiceShield APK** popup label and an optional **Live APK Emulator** toggle (Appetize.io embed).
+
+Configure these optional environment variables in Vercel (see [frontend/.env.example](frontend/.env.example)):
+
+| Variable | Description |
+|----------|-------------|
+| `VITE_API_BASE` | Backend FastAPI URL (defaults to `https://voice-shield-hqyg.onrender.com`) |
+| `VITE_APK_URL` | Direct download URL for `VoiceShield.apk` (defaults to GitHub Releases latest) |
+| `VITE_APK_VERSION` | Version badge shown on the Install APK popup (defaults to `v1.0`) |
+| `VITE_APPETIZE_URL` | Optional Appetize.io embed URL to stream the raw `.apk` binary on the web |
+
+To publish `VoiceShield.apk` automatically to GitHub Releases, trigger the **Build & Release VoiceShield Android APK** workflow in GitHub Actions (`.github/workflows/build-apk.yml`) or push a `v*` tag.
 
 ```bash
 cd frontend
@@ -245,9 +256,9 @@ npm run build
 
 ### Backend (Render)
 
-The backend is deployed on Render at:
+The live backend is deployed on Render at:
 ```
-https://voice-shield-backend-7xpl.onrender.com/
+https://voice-shield-hqyg.onrender.com
 ```
 
 ---

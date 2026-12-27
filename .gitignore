@@ -179,6 +179,7 @@ logs/
 *.mp3
 *.mp4
 !app/src/main/res/raw/*
+!frontend/public/audio/*
 
 # ===========================
 # Temporary Files
