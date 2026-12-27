@@ -22,6 +22,9 @@ export default function ActiveCallScreen({ currentUser, onToast }) {
   const navigate = useNavigate();
   const {
     callState,
+    callStatusMsg,
+    wsConnected,
+    g711Active,
     activePeerName,
     activePeerPhone,
     duration,
@@ -178,6 +181,20 @@ export default function ActiveCallScreen({ currentUser, onToast }) {
             <button className="vs-icon-btn" style={{ width: 24, height: 24 }} onClick={() => setShowModelPopup(false)}>
               <X size={15} />
             </button>
+          </div>
+        )}
+
+        {/* Real-time Signaling & Audio Bridge Status */}
+        {(callStatusMsg || callState !== 'idle') && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: 'center' }}>
+            {callStatusMsg && (
+              <span className={`vs-pill ${callState === 'offline' ? 'warn' : 'safe'}`} style={{ padding: '4px 10px' }}>
+                {callStatusMsg}
+              </span>
+            )}
+            <span className={`vs-pill ${g711Active ? 'safe' : wsConnected ? 'primary' : 'neutral'}`} style={{ padding: '4px 10px' }}>
+              {g711Active ? 'G.711 μ-law + WebRTC Live' : wsConnected ? 'Signaling Ready' : 'Offline Mode'}
+            </span>
           </div>
         )}
 

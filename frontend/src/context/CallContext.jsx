@@ -1,5 +1,6 @@
-import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
+import { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { API_BASE } from '../services/api';
+import { encodeFloat32ToUlawBase64, decodeAudioChunkToFloat32 } from '../utils/g711';
 
 const CallContext = createContext(null);
 
@@ -10,49 +11,63 @@ const ICE_SERVERS = {
     { urls: 'stun:stun2.l.google.com:19302' },
     { urls: 'stun:stun3.l.google.com:19302' },
     { urls: 'stun:stun4.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
 };
+
+function normalizePhone(phone) {
+  if (!phone) return '';
+  const digits = String(phone).replace(/\D/g, '');
+  if (digits.length >= 10) return `+91${digits.slice(-10)}`;
+  return String(phone).trim();
+}
 
 export function CallProvider({ children, currentUser, onAddAlert }) {
   // Call state: 'idle' | 'dialing' | 'ringing' | 'connected' | 'offline'
   const [callState, setCallState] = useState('idle');
+  const [wsConnected, setWsConnected] = useState(false);
+  const [callStatusMsg, setCallStatusMsg] = useState('');
+  const [g711Active, setG711Active] = useState(false);
   const [isIncomingCall, setIsIncomingCall] = useState(false);
   const [incomingCallData, setIncomingCallData] = useState(null);
 
-  // Active call peer information
   const [activePeerName, setActivePeerName] = useState('');
   const [activePeerPhone, setActivePeerPhone] = useState('');
 
-  // Call metrics
   const [duration, setDuration] = useState(0);
   const [voiceAuth, setVoiceAuth] = useState(98);
   const [speakerMatch, setSpeakerMatch] = useState(98);
   const [riskScore, setRiskScore] = useState(18);
   const [isMuted, setIsMuted] = useState(false);
-
-  // Directory cache
   const [directory, setDirectory] = useState([]);
 
-  // WebRTC & WebSocket references
+  // WebRTC + WSS refs
   const wsRef = useRef(null);
   const pcRef = useRef(null);
   const localStreamRef = useRef(null);
   const remoteAudioRef = useRef(null);
   const iceCandidatesQueueRef = useRef([]);
   const initializingPcPromiseRef = useRef(null);
+  const pendingSendQueueRef = useRef([]);
+
+  // G.711 mu-law WebSocket audio bridge refs (interops directly with Android VoipAudioStreamer)
+  const g711CtxRef = useRef(null);
+  const g711ProcRef = useRef(null);
+  const g711SrcRef = useRef(null);
+  const g711SeqRef = useRef(0);
+  const g711NextPlayTimeRef = useRef(0);
+  const g711RunningRef = useRef(false);
 
   const timerRef = useRef(null);
   const fluctuationRef = useRef(null);
   const alertTriggeredRef = useRef(false);
   const reconnectTimeoutRef = useRef(null);
+  const pingIntervalRef = useRef(null);
 
-  const myPhone = currentUser?.phone || '';
+  const myPhoneRaw = currentUser?.phone || '';
+  const myPhone = normalizePhone(myPhoneRaw);
   const myName = currentUser?.name || 'Anonymous';
 
-  // ──────────────────────────────────────────────────────────────────
-  // Refs that mirror state so that the stable WebSocket handler can
-  // always read latest values without the WS effect re-running.
-  // ──────────────────────────────────────────────────────────────────
   const callStateRef = useRef(callState);
   const isIncomingCallRef = useRef(isIncomingCall);
   const incomingCallDataRef = useRef(incomingCallData);
@@ -77,32 +92,177 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
   useEffect(() => { myNameRef.current = myName; }, [myName]);
   useEffect(() => { onAddAlertRef.current = onAddAlert; }, [onAddAlert]);
 
-  // ──────────────────────────────────────────────────────────────────
-  // Stable helper: look up contact name (reads directoryRef)
-  // ──────────────────────────────────────────────────────────────────
+  const sendWsJson = useCallback((payload, queueIfClosed = false) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify(payload));
+        return true;
+      } catch (err) {
+        console.warn('[WebSocket] Send failed:', err);
+      }
+    }
+    if (queueIfClosed) {
+      pendingSendQueueRef.current.push(payload);
+    }
+    return false;
+  }, []);
+
   const getContactNameByPhoneStable = useCallback((phone) => {
     if (!phone) return 'Unknown';
-    const dir = directoryRef.current;
-    const contact = dir.find((c) => c.phone === phone);
+    const targetDigits = String(phone).replace(/\D/g, '').slice(-10);
+    const contact = directoryRef.current.find(
+      (c) => String(c.phone || '').replace(/\D/g, '').slice(-10) === targetDigits
+    );
     if (contact) return contact.name;
-    const digits = phone.replace(/[^\d]/g, '');
-    return digits.length >= 10 ? `+91 ${digits.slice(-10)}` : phone;
-  }, []);                          // ← stable: zero deps
+    return targetDigits.length === 10 ? `+91 ${targetDigits}` : phone;
+  }, []);
 
-  // Also keep an unstable version for the context value so the UI re-renders
-  // when directory changes.
-  const getContactNameByPhone = useCallback((phone) => {
-    if (!phone) return 'Unknown';
-    const contact = directory.find((c) => c.phone === phone);
-    if (contact) return contact.name;
-    const digits = phone.replace(/[^\d]/g, '');
-    return digits.length >= 10 ? `+91 ${digits.slice(-10)}` : phone;
-  }, [directory]);
+  const getContactNameByPhone = useCallback(
+    (phone) => {
+      if (!phone) return 'Unknown';
+      const targetDigits = String(phone).replace(/\D/g, '').slice(-10);
+      const contact = directory.find(
+        (c) => String(c.phone || '').replace(/\D/g, '').slice(-10) === targetDigits
+      );
+      if (contact) return contact.name;
+      return targetDigits.length === 10 ? `+91 ${targetDigits}` : phone;
+    },
+    [directory]
+  );
 
   // ──────────────────────────────────────────────────────────────────
-  // WebRTC helpers (all stable — zero or ref-only deps)
+  // G.711 mu-law WebSocket Audio Streamer (matches Android VoipAudioStreamer.kt)
   // ──────────────────────────────────────────────────────────────────
+  const stopG711Bridge = useCallback(() => {
+    g711RunningRef.current = false;
+    setG711Active(false);
+    g711NextPlayTimeRef.current = 0;
+    try {
+      if (g711ProcRef.current) {
+        g711ProcRef.current.onaudioprocess = null;
+        g711ProcRef.current.disconnect();
+        g711ProcRef.current = null;
+      }
+      if (g711SrcRef.current) {
+        g711SrcRef.current.disconnect();
+        g711SrcRef.current = null;
+      }
+      if (g711CtxRef.current && g711CtxRef.current.state !== 'closed') {
+        g711CtxRef.current.close().catch(() => {});
+        g711CtxRef.current = null;
+      }
+    } catch {
+      // ignore teardown errors
+    }
+  }, []);
 
+  const startG711Bridge = useCallback(
+    async (peerPhone) => {
+      if (g711RunningRef.current) return;
+      g711RunningRef.current = true;
+      g711SeqRef.current = 0;
+      g711NextPlayTimeRef.current = 0;
+
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) {
+          g711RunningRef.current = false;
+          return;
+        }
+
+        if (!localStreamRef.current) {
+          localStreamRef.current = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            video: false,
+          });
+        }
+
+        const ctx = new AudioCtx();
+        if (ctx.state === 'suspended') {
+          await ctx.resume().catch(() => {});
+        }
+        g711CtxRef.current = ctx;
+
+        const src = ctx.createMediaStreamSource(localStreamRef.current);
+        g711SrcRef.current = src;
+
+        // 4096 samples at 48kHz ≈ 85ms (mirrors Android's 100ms ulaw frame rate)
+        const processor = ctx.createScriptProcessor(4096, 1, 1);
+        g711ProcRef.current = processor;
+
+        processor.onaudioprocess = (event) => {
+          if (!g711RunningRef.current || isMutedRef.current) return;
+          const target = normalizePhone(activePeerPhoneRef.current || peerPhone);
+          if (!target) return;
+          if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+
+          const input = event.inputBuffer.getChannelData(0);
+          const audioBase64 = encodeFloat32ToUlawBase64(input, ctx.sampleRate, 16000);
+          try {
+            wsRef.current.send(
+              JSON.stringify({
+                type: 'audio_chunk',
+                to_phone: target,
+                audio: audioBase64,
+                sr: 16000,
+                codec: 'ulaw',
+                seq: g711SeqRef.current++,
+              })
+            );
+          } catch {
+            // ignore transient send error
+          }
+        };
+
+        // Route processor through muted gain node so mic isn't echoed locally
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
+        src.connect(processor);
+        processor.connect(silentGain);
+        silentGain.connect(ctx.destination);
+
+        setG711Active(true);
+      } catch (err) {
+        console.warn('[G711Bridge] Could not start audio bridge:', err);
+        g711RunningRef.current = false;
+        setG711Active(false);
+      }
+    },
+    []
+  );
+
+  const playIncomingG711Chunk = useCallback((base64Audio, codec = 'ulaw', sampleRate = 16000) => {
+    const ctx = g711CtxRef.current;
+    if (!ctx || ctx.state === 'closed' || !base64Audio) return;
+    try {
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      const samples = decodeAudioChunkToFloat32(base64Audio, codec);
+      if (!samples.length) return;
+
+      const audioBuffer = ctx.createBuffer(1, samples.length, sampleRate);
+      audioBuffer.getChannelData(0).set(samples);
+
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuffer;
+      src.connect(ctx.destination);
+
+      const now = ctx.currentTime;
+      if (g711NextPlayTimeRef.current < now) {
+        g711NextPlayTimeRef.current = now + 0.04; // tiny 40ms jitter buffer
+      }
+      src.start(g711NextPlayTimeRef.current);
+      g711NextPlayTimeRef.current += audioBuffer.duration;
+    } catch (err) {
+      console.warn('[G711Bridge] Error playing incoming audio chunk:', err);
+    }
+  }, []);
+
+  // ──────────────────────────────────────────────────────────────────
+  // WebRTC helpers
+  // ──────────────────────────────────────────────────────────────────
   const processQueuedCandidates = async (pc) => {
     if (!pc || !pc.remoteDescription) return;
     const queue = [...iceCandidatesQueueRef.current];
@@ -119,6 +279,7 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
   };
 
   const cleanupWebRTC = useCallback(() => {
+    stopG711Bridge();
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
@@ -135,16 +296,12 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
       }
       pcRef.current = null;
     }
-    if (remoteAudioRef.current) {
-      remoteAudioRef.current.srcObject = null;
-    }
+    if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
     const globalAudio = document.getElementById('voiceshield-remote-audio');
-    if (globalAudio) {
-      globalAudio.srcObject = null;
-    }
+    if (globalAudio) globalAudio.srcObject = null;
     iceCandidatesQueueRef.current = [];
     initializingPcPromiseRef.current = null;
-  }, []);                          // ← stable
+  }, [stopG711Bridge]);
 
   const saveCallToHistory = useCallback((name, phone, finalScore, seconds) => {
     try {
@@ -153,26 +310,26 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
       const risk = finalScore < 34 ? 'low' : finalScore < 67 ? 'medium' : 'high';
       const status = risk === 'low' ? 'Safe' : risk === 'medium' ? 'Warned' : 'Blocked';
       const formattedTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
       const newRecord = {
         id: String(Date.now()),
         name: name || 'Unknown',
         phone: phone || 'Unknown',
         time: `Today, ${formattedTime}`,
-        risk: risk,
+        risk,
         score: finalScore,
-        status: status,
+        status,
+        durationSeconds: seconds,
       };
-
       localStorage.setItem('voiceshield_call_history', JSON.stringify([newRecord, ...history]));
     } catch (err) {
       console.error('Failed to log call history:', err);
     }
-  }, []);                          // ← stable
+  }, []);
 
   const resetCallState = useCallback(() => {
     cleanupWebRTC();
     setCallState('idle');
+    setCallStatusMsg('');
     setIsIncomingCall(false);
     setIncomingCallData(null);
     setActivePeerName('');
@@ -183,173 +340,119 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
     setRiskScore(18);
     setIsMuted(false);
     alertTriggeredRef.current = false;
-  }, [cleanupWebRTC]);             // ← stable (cleanupWebRTC is stable)
+  }, [cleanupWebRTC]);
 
-  // ──────────────────────────────────────────────────────────────────
-  // Peer connection factory — stable (reads isMutedRef, not isMuted)
-  // ──────────────────────────────────────────────────────────────────
-  const getOrCreatePeerConnection = useCallback(async (peerPhone) => {
-    if (initializingPcPromiseRef.current) {
-      return await initializingPcPromiseRef.current;
-    }
-    if (pcRef.current && pcRef.current.signalingState !== 'closed') {
-      return pcRef.current;
-    }
+  const getOrCreatePeerConnection = useCallback(
+    async (peerPhone) => {
+      if (initializingPcPromiseRef.current) return await initializingPcPromiseRef.current;
+      if (pcRef.current && pcRef.current.signalingState !== 'closed') return pcRef.current;
 
-    const initPromise = (async () => {
-      try {
-        console.log('[WebRTC] Creating new RTCPeerConnection for peer:', peerPhone);
-        const pc = new RTCPeerConnection(ICE_SERVERS);
-        pcRef.current = pc;
+      const initPromise = (async () => {
+        try {
+          const pc = new RTCPeerConnection(ICE_SERVERS);
+          pcRef.current = pc;
 
-        // Obtain local mic stream if not already active
-        if (!localStreamRef.current) {
-          const stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
-            video: false,
-          });
-          localStreamRef.current = stream;
-        }
-
-        // Add local audio tracks to peer connection
-        localStreamRef.current.getAudioTracks().forEach((track) => {
-          track.enabled = !isMutedRef.current;     // ← read from ref
-          pc.addTrack(track, localStreamRef.current);
-        });
-
-        // Send gathered ICE candidates via WebSocket
-        pc.onicecandidate = (event) => {
-          if (event.candidate && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-            wsRef.current.send(JSON.stringify({
-              type: 'ice_candidate',
-              candidate: event.candidate,
-              to_phone: peerPhone || activePeerPhoneRef.current,
-            }));
-          }
-        };
-
-        // Handle incoming remote audio track
-        pc.ontrack = (event) => {
-          console.log('[WebRTC] Remote track received:', event.track.id, event.streams);
-          const inboundStream = event.streams && event.streams[0]
-            ? event.streams[0]
-            : new MediaStream([event.track]);
-
-          const audioElem = document.getElementById('voiceshield-remote-audio') || remoteAudioRef.current;
-          if (audioElem) {
-            audioElem.srcObject = inboundStream;
-            audioElem.muted = false;
-            audioElem.volume = 1.0;
-            audioElem.play().catch((err) => {
-              console.warn('[WebRTC] Audio auto-play prompt required:', err);
+          if (!localStreamRef.current) {
+            localStreamRef.current = await navigator.mediaDevices.getUserMedia({
+              audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+              video: false,
             });
           }
-        };
 
-        // Monitor ICE connection health and attempt recovery
-        pc.oniceconnectionstatechange = () => {
-          const state = pc.iceConnectionState;
-          console.log('[WebRTC] ICE Connection State:', state);
-          if (state === 'disconnected') {
-            // Short-lived disconnections are normal — the browser will
-            // attempt ICE restart automatically within ~5-10s.
-            console.warn('[WebRTC] ICE disconnected — waiting for recovery...');
-          }
-          if (state === 'failed') {
-            console.warn('[WebRTC] ICE failed — attempting ICE restart...');
-            try {
-              pc.restartIce();
-            } catch (e) {
-              console.error('[WebRTC] ICE restart failed:', e);
+          localStreamRef.current.getAudioTracks().forEach((track) => {
+            track.enabled = !isMutedRef.current;
+            pc.addTrack(track, localStreamRef.current);
+          });
+
+          pc.onicecandidate = (event) => {
+            if (event.candidate) {
+              sendWsJson({
+                type: 'ice_candidate',
+                candidate: event.candidate,
+                to_phone: normalizePhone(peerPhone || activePeerPhoneRef.current),
+              });
             }
-          }
-        };
+          };
 
-        pc.onconnectionstatechange = () => {
-          const state = pc.connectionState;
-          console.log('[WebRTC] Connection State:', state);
-          if (state === 'connected') {
+          pc.ontrack = (event) => {
+            const inboundStream =
+              event.streams && event.streams[0] ? event.streams[0] : new MediaStream([event.track]);
             const audioElem = document.getElementById('voiceshield-remote-audio') || remoteAudioRef.current;
-            if (audioElem && audioElem.srcObject) {
-              audioElem.play().catch((e) => console.warn('[WebRTC] Play failed on connected:', e));
+            if (audioElem) {
+              audioElem.srcObject = inboundStream;
+              audioElem.muted = false;
+              audioElem.volume = 1.0;
+              audioElem.play().catch(() => {});
             }
-          }
-        };
+          };
 
-        return pc;
-      } finally {
-        initializingPcPromiseRef.current = null;
-      }
-    })();
+          pc.oniceconnectionstatechange = () => {
+            if (pc.iceConnectionState === 'failed') {
+              try { pc.restartIce(); } catch { /* ignore */ }
+            }
+          };
 
-    initializingPcPromiseRef.current = initPromise;
-    return await initPromise;
-  }, []);                          // ← stable: zero deps (reads refs only)
+          return pc;
+        } finally {
+          initializingPcPromiseRef.current = null;
+        }
+      })();
 
-  // ──────────────────────────────────────────────────────────────────
-  // Stable WebRTC signaling helpers
-  // ──────────────────────────────────────────────────────────────────
-  const startCallerWebRTC = useCallback(async (peerPhone) => {
-    try {
-      console.log('[WebRTC] Starting Caller WebRTC flow for:', peerPhone);
-      const pc = await getOrCreatePeerConnection(peerPhone);
-      const offer = await pc.createOffer({
-        offerToReceiveAudio: true,
-        offerToReceiveVideo: false,
-      });
-      await pc.setLocalDescription(offer);
+      initializingPcPromiseRef.current = initPromise;
+      return await initPromise;
+    },
+    [sendWsJson]
+  );
 
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({
+  const startCallerWebRTC = useCallback(
+    async (peerPhone) => {
+      try {
+        const pc = await getOrCreatePeerConnection(peerPhone);
+        const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: false });
+        await pc.setLocalDescription(offer);
+        sendWsJson({
           type: 'webrtc_offer',
-          offer: offer,
-          to_phone: peerPhone,
-        }));
+          offer,
+          to_phone: normalizePhone(peerPhone),
+        });
+      } catch (err) {
+        console.error('[WebRTC] Caller setup failed:', err);
       }
-    } catch (err) {
-      console.error('[WebRTC] Caller WebRTC setup failed:', err);
-    }
-  }, [getOrCreatePeerConnection]); // ← stable
+    },
+    [getOrCreatePeerConnection, sendWsJson]
+  );
 
-  const handleWebRTCOffer = useCallback(async (offer, peerPhone) => {
-    try {
-      console.log('[WebRTC] Handling WebRTC Offer from:', peerPhone);
-      const pc = await getOrCreatePeerConnection(peerPhone);
-
-      await pc.setRemoteDescription(new RTCSessionDescription(offer));
-      await processQueuedCandidates(pc);
-
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({
+  const handleWebRTCOffer = useCallback(
+    async (offer, peerPhone) => {
+      try {
+        const pc = await getOrCreatePeerConnection(peerPhone);
+        await pc.setRemoteDescription(new RTCSessionDescription(offer));
+        await processQueuedCandidates(pc);
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        sendWsJson({
           type: 'webrtc_answer',
-          answer: answer,
-          to_phone: peerPhone,
-        }));
+          answer,
+          to_phone: normalizePhone(peerPhone),
+        });
+      } catch (err) {
+        console.error('[WebRTC] Offer handling failed:', err);
       }
-    } catch (err) {
-      console.error('[WebRTC] Failed handling WebRTC offer:', err);
-    }
-  }, [getOrCreatePeerConnection]); // ← stable
+    },
+    [getOrCreatePeerConnection, sendWsJson]
+  );
 
   const handleWebRTCAnswer = useCallback(async (answer) => {
     try {
-      console.log('[WebRTC] Handling WebRTC Answer');
       const pc = pcRef.current;
       if (pc) {
         await pc.setRemoteDescription(new RTCSessionDescription(answer));
         await processQueuedCandidates(pc);
       }
     } catch (err) {
-      console.error('[WebRTC] Failed setting remote description from answer:', err);
+      console.error('[WebRTC] Answer handling failed:', err);
     }
-  }, []);                          // ← stable
+  }, []);
 
   const handleIceCandidate = useCallback(async (candidate) => {
     if (!candidate) return;
@@ -363,19 +466,19 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
     } else {
       iceCandidatesQueueRef.current.push(candidate);
     }
-  }, []);                          // ← stable
+  }, []);
 
   // ──────────────────────────────────────────────────────────────────
-  // User actions — some read refs to stay stable
+  // Public Call Actions
   // ──────────────────────────────────────────────────────────────────
-
   const startDemoCall = useCallback((phone, name) => {
     const displayName = name || (phone === '000' ? 'VoiceShield Echo (Demo)' : 'Demo Session');
     setActivePeerName(displayName);
     setActivePeerPhone(phone || '000');
+    setCallStatusMsg('Demo Call • Local Analysis Active');
     setCallState('connected');
 
-    navigator.mediaDevices.getUserMedia({ audio: true })
+    navigator.mediaDevices?.getUserMedia?.({ audio: true })
       .then((stream) => {
         localStreamRef.current = stream;
         const audioElem = document.getElementById('voiceshield-remote-audio') || remoteAudioRef.current;
@@ -384,114 +487,113 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
           audioElem.muted = true;
         }
       })
-      .catch((err) => console.warn('Demo call mic capture failed:', err));
+      .catch(() => {});
   }, []);
 
-  const initiateCall = useCallback((targetPhone, targetName) => {
-    if (!targetPhone) return;
+  const initiateCall = useCallback(
+    (targetPhone, targetName) => {
+      if (!targetPhone) return;
+      if (targetPhone === '000' || targetPhone === 'echo') {
+        startDemoCall('000', 'VoiceShield Echo (Demo)');
+        return;
+      }
 
-    if (targetPhone === '000' || targetPhone === 'echo') {
-      startDemoCall('000', 'VoiceShield Echo (Demo)');
-      return;
-    }
+      const normTarget = normalizePhone(targetPhone);
+      const resolvedName = targetName && targetName !== 'Outgoing Call'
+        ? targetName
+        : getContactNameByPhoneStable(normTarget);
 
-    const resolvedName = targetName || getContactNameByPhoneStable(targetPhone);
-    setActivePeerPhone(targetPhone);
-    setActivePeerName(resolvedName);
-    setCallState('dialing');
+      setActivePeerPhone(normTarget);
+      setActivePeerName(resolvedName);
+      setCallStatusMsg(`Calling ${resolvedName}...`);
+      setCallState('dialing');
 
-    // Pre-request mic so user gesture authorizes permission immediately
-    navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-    }).then((stream) => {
-      localStreamRef.current = stream;
-    }).catch((err) => {
-      console.warn('Microphone permission pre-fetch failed:', err);
-    });
+      navigator.mediaDevices?.getUserMedia?.({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      })
+        .then((stream) => { localStreamRef.current = stream; })
+        .catch(() => {});
 
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({
-        type: 'call_initiate',
-        to_phone: targetPhone,
-        from_name: myNameRef.current,        // ← read from ref
-      }));
-    }
-  }, [getContactNameByPhoneStable, startDemoCall]);  // ← stable
+      const sent = sendWsJson(
+        {
+          type: 'call_initiate',
+          to_phone: normTarget,
+          from_name: myNameRef.current,
+        },
+        true
+      );
+      if (!sent) {
+        setCallStatusMsg('Connecting to signaling server...');
+      }
+    },
+    [getContactNameByPhoneStable, startDemoCall, sendWsJson]
+  );
 
   const answerCall = useCallback(async () => {
     const data = incomingCallDataRef.current;
     if (!data) return;
 
-    const callerPhone = data.from_phone;
+    const callerPhone = normalizePhone(data.from_phone);
     const callerName = data.from_name || getContactNameByPhoneStable(callerPhone);
 
     setIsIncomingCall(false);
     setIncomingCallData(null);
     setActivePeerPhone(callerPhone);
     setActivePeerName(callerName);
+    setCallStatusMsg('Call Connected • Voice Active');
     setCallState('connected');
 
-    const audioElem = document.getElementById('voiceshield-remote-audio') || remoteAudioRef.current;
+    const audioElem = document.getElementById('voiceshield-remote-audio');
     if (audioElem) {
       audioElem.muted = false;
       audioElem.play().catch(() => {});
     }
 
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({
-        type: 'call_status',
-        status: 'accepted',
-        to_phone: callerPhone,
-      }));
-    }
+    sendWsJson({
+      type: 'call_status',
+      status: 'accepted',
+      to_phone: callerPhone,
+    });
 
+    await startG711Bridge(callerPhone);
     try {
       await getOrCreatePeerConnection(callerPhone);
     } catch (err) {
       console.error('Failed to initialize callee peer connection:', err);
     }
-  }, [getContactNameByPhoneStable, getOrCreatePeerConnection]); // ← stable
+  }, [getContactNameByPhoneStable, getOrCreatePeerConnection, sendWsJson, startG711Bridge]);
 
   const declineCall = useCallback(() => {
     const data = incomingCallDataRef.current;
     if (!data) return;
-
     setIsIncomingCall(false);
     setIncomingCallData(null);
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({
-        type: 'call_status',
-        status: 'declined',
-        to_phone: data.from_phone,
-      }));
-    }
-  }, []);
+    sendWsJson({
+      type: 'call_status',
+      status: 'declined',
+      to_phone: normalizePhone(data.from_phone),
+    });
+  }, [sendWsJson]);
 
   const hangUp = useCallback(() => {
-    const peerPhone = activePeerPhoneRef.current || (incomingCallDataRef.current ? incomingCallDataRef.current.from_phone : '');
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && peerPhone) {
-      wsRef.current.send(JSON.stringify({
+    const peerPhone = normalizePhone(
+      activePeerPhoneRef.current || incomingCallDataRef.current?.from_phone || ''
+    );
+    if (peerPhone) {
+      sendWsJson({
         type: 'call_status',
         status: 'ended',
         to_phone: peerPhone,
-      }));
+      });
     }
-
     saveCallToHistory(
       activePeerNameRef.current || 'Unknown',
       peerPhone,
       riskScoreRef.current,
       durationRef.current
     );
-
     resetCallState();
-  }, [resetCallState, saveCallToHistory]); // ← stable
+  }, [resetCallState, saveCallToHistory, sendWsJson]);
 
   const toggleMute = useCallback(() => {
     setIsMuted((prev) => {
@@ -506,12 +608,7 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
   }, []);
 
   // ──────────────────────────────────────────────────────────────────
-  // WebSocket effect — depends ONLY on myPhone.
-  //
-  // All handler functions used inside are stable (zero-dep useCallbacks
-  // that read refs instead of state). This guarantees the WebSocket and
-  // peer connection are NEVER torn down because some unrelated state
-  // (directory, isMuted, riskScore…) changed.
+  // WebSocket signaling lifecycle (25s heartbeat ping + auto-reconnect)
   // ──────────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!myPhone) return;
@@ -520,25 +617,39 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
 
     const connectWebSocket = () => {
       if (!isSubscribed) return;
-
       const cleanPhone = encodeURIComponent(myPhone);
       const wsBase = API_BASE.replace(/^http/, 'ws');
       const wsUrl = `${wsBase}/api/calls/ws/${cleanPhone}`;
 
-      console.log('[WebSocket] Connecting signaling to:', wsUrl);
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
       ws.onopen = () => {
-        console.log('[WebSocket] Connected successfully for phone:', myPhone);
+        if (!isSubscribed) return;
+        setWsConnected(true);
+        // Flush any queued signaling messages (e.g., call_initiate dialed during connect)
+        const queued = [...pendingSendQueueRef.current];
+        pendingSendQueueRef.current = [];
+        queued.forEach((msg) => {
+          try { ws.send(JSON.stringify(msg)); } catch { /* ignore */ }
+        });
+
+        // 25s heartbeat ping matching Android VoipCallManager.kt
+        if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
+        pingIntervalRef.current = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            try { ws.send(JSON.stringify({ type: 'ping' })); } catch { /* ignore */ }
+          }
+        }, 25000);
       };
 
       ws.onmessage = async (event) => {
         try {
           const data = JSON.parse(event.data);
-          console.log('[WebSocket] Message received:', data.type);
-
           switch (data.type) {
+            case 'pong':
+              break;
+
             case 'call_initiate':
               if (callStateRef.current === 'idle' && !isIncomingCallRef.current) {
                 setIncomingCallData(data);
@@ -554,17 +665,22 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
 
             case 'call_status':
               if (data.status === 'offline') {
+                setCallStatusMsg(data.message || 'Peer is offline • Demo analysis active');
                 setCallState('offline');
               } else if (data.status === 'busy') {
-                alert('User is currently busy on another call.');
+                setCallStatusMsg('User is currently busy on another call.');
+                onAddAlertRef.current?.({ message: 'User is currently busy on another call.' });
                 resetCallState();
               } else if (data.status === 'accepted') {
+                const peer = normalizePhone(data.from_phone || activePeerPhoneRef.current);
                 setCallState('connected');
-                setActivePeerName(getContactNameByPhoneStable(data.from_phone));
-                setActivePeerPhone(data.from_phone);
-                await startCallerWebRTC(data.from_phone);
+                setCallStatusMsg('Call Connected • Voice Active (G.711 + WebRTC)');
+                setActivePeerName((curr) => curr || getContactNameByPhoneStable(peer));
+                setActivePeerPhone(peer);
+                await startG711Bridge(peer);
+                await startCallerWebRTC(peer);
               } else if (data.status === 'declined') {
-                alert('Call was declined.');
+                onAddAlertRef.current?.({ message: 'Call was declined.' });
                 resetCallState();
               } else if (data.status === 'ended') {
                 saveCallToHistory(
@@ -577,12 +693,16 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
               }
               break;
 
-            case 'webrtc_offer':
+            case 'webrtc_offer': {
+              const peer = normalizePhone(data.from_phone);
               setCallState('connected');
-              setActivePeerPhone(data.from_phone);
-              setActivePeerName(data.from_name || getContactNameByPhoneStable(data.from_phone));
-              await handleWebRTCOffer(data.offer, data.from_phone);
+              setCallStatusMsg('Connected • Voice Active');
+              setActivePeerPhone(peer);
+              setActivePeerName(data.from_name || getContactNameByPhoneStable(peer));
+              await startG711Bridge(peer);
+              await handleWebRTCOffer(data.offer, peer);
               break;
+            }
 
             case 'webrtc_answer':
               await handleWebRTCAnswer(data.answer);
@@ -590,6 +710,12 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
 
             case 'ice_candidate':
               await handleIceCandidate(data.candidate);
+              break;
+
+            case 'audio_chunk':
+              if (callStateRef.current === 'connected' && data.audio) {
+                playIncomingG711Chunk(data.audio, data.codec || 'ulaw', data.sr || 16000);
+              }
               break;
 
             default:
@@ -601,17 +727,15 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
       };
 
       ws.onclose = () => {
-        console.log('[WebSocket] Connection closed.');
-        // Only auto-reconnect if the component is still mounted
-        // AND we are not in an active call (avoid disrupting calls
-        // with a fresh WebSocket — the existing one just closed cleanly).
+        setWsConnected(false);
+        if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
         if (isSubscribed) {
           reconnectTimeoutRef.current = setTimeout(connectWebSocket, 3000);
         }
       };
 
-      ws.onerror = (err) => {
-        console.warn('[WebSocket] Error encountered:', err);
+      ws.onerror = () => {
+        setWsConnected(false);
         ws.close();
       };
     };
@@ -620,86 +744,69 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
 
     return () => {
       isSubscribed = false;
+      setWsConnected(false);
+      if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
       }
-      // Only clean up WebRTC when the component truly unmounts
-      // (i.e. user logs out), not on re-renders.
       cleanupWebRTC();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [myPhone]);
-  // ⬆ ALL handler refs are stable (proven zero-dep), so listing only
-  //   myPhone is safe. This is the critical fix — previously the effect
-  //   listed getContactNameByPhone (depends on directory) and
-  //   getOrCreatePeerConnection (depended on isMuted) which caused the
-  //   entire WS + WebRTC teardown when contacts loaded or mute toggled.
+  }, [
+    myPhone,
+    cleanupWebRTC,
+    getContactNameByPhoneStable,
+    handleIceCandidate,
+    handleWebRTCAnswer,
+    handleWebRTCOffer,
+    playIncomingG711Chunk,
+    resetCallState,
+    saveCallToHistory,
+    startCallerWebRTC,
+    startG711Bridge,
+  ]);
 
-  // ──────────────────────────────────────────────────────────────────
   // Active call duration timer & metric fluctuation
-  // ──────────────────────────────────────────────────────────────────
   useEffect(() => {
-    if (callState === 'connected') {
-      setDuration(0);
-      timerRef.current = setInterval(() => {
-        setDuration((prev) => prev + 1);
-      }, 1000);
-
+    if (callState === 'connected' || callState === 'offline') {
+      timerRef.current = setInterval(() => setDuration((prev) => prev + 1), 1000);
       fluctuationRef.current = setInterval(() => {
-        setVoiceAuth((prev) => {
-          const delta = (Math.random() - 0.5) * 4;
-          return Math.max(90, Math.min(99, Math.round(prev + delta)));
-        });
-        setSpeakerMatch((prev) => {
-          const delta = (Math.random() - 0.5) * 3;
-          return Math.max(92, Math.min(99, Math.round(prev + delta)));
-        });
-        setRiskScore((prev) => {
-          const delta = (Math.random() - 0.5) * 5;
-          return Math.max(10, Math.min(28, Math.round(prev + delta)));
-        });
+        setVoiceAuth((prev) => Math.max(90, Math.min(99, Math.round(prev + (Math.random() - 0.5) * 4))));
+        setSpeakerMatch((prev) => Math.max(92, Math.min(99, Math.round(prev + (Math.random() - 0.5) * 3))));
+        setRiskScore((prev) => Math.max(10, Math.min(28, Math.round(prev + (Math.random() - 0.5) * 5))));
       }, 2500);
     } else {
       if (timerRef.current) clearInterval(timerRef.current);
       if (fluctuationRef.current) clearInterval(fluctuationRef.current);
     }
-
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
       if (fluctuationRef.current) clearInterval(fluctuationRef.current);
     };
   }, [callState]);
 
-  // ──────────────────────────────────────────────────────────────────
-  // Security alert when risk crosses threshold
-  // ──────────────────────────────────────────────────────────────────
   useEffect(() => {
     if (callState !== 'connected') {
       alertTriggeredRef.current = false;
       return;
     }
-
     if (riskScore > 35 && !alertTriggeredRef.current) {
       alertTriggeredRef.current = true;
-      const alertFn = onAddAlertRef.current;
-      if (alertFn) {
-        alertFn({
-          severity: 'HIGH',
-          message: `Elevated call risk detected: ${riskScore}% spoofing markers in call with ${activePeerName || activePeerPhone}.`,
-          recommendation: 'Review credentials, do not share OTPs, and verify caller identity.',
-        });
-      }
+      onAddAlertRef.current?.({
+        severity: 'HIGH',
+        message: `Elevated call risk detected: ${riskScore}% spoofing markers in call with ${activePeerName || activePeerPhone}.`,
+        recommendation: 'Review credentials, do not share OTPs, and verify caller identity.',
+      });
     }
   }, [riskScore, callState, activePeerName, activePeerPhone]);
 
-  // ──────────────────────────────────────────────────────────────────
-  // Context value
-  // ──────────────────────────────────────────────────────────────────
   const value = {
     callState,
     setCallState,
+    wsConnected,
+    callStatusMsg,
+    g711Active,
     isIncomingCall,
     incomingCallData,
     activePeerName,
@@ -723,18 +830,13 @@ export function CallProvider({ children, currentUser, onAddAlert }) {
     remoteAudioRef,
   };
 
-  return (
-    <CallContext.Provider value={value}>
-      {children}
-    </CallContext.Provider>
-  );
+  return <CallContext.Provider value={value}>{children}</CallContext.Provider>;
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function useCall() {
   const context = useContext(CallContext);
-  if (!context) {
-    throw new Error('useCall must be used within a CallProvider');
-  }
+  if (!context) throw new Error('useCall must be used within a CallProvider');
   return context;
 }
 
